@@ -275,6 +275,8 @@ pub struct EcmascriptOptions {
     pub inline_helpers: bool,
     /// Whether to infer side effect free modules via local analysis. Defaults to true.
     pub infer_module_side_effects: bool,
+    /// Whether to mangle (shorten) exported names for smaller bundle sizes.
+    pub mangle_export_names: bool,
 }
 
 #[turbo_tasks::value]
@@ -830,42 +832,29 @@ impl EcmascriptChunkPlaceable for EcmascriptModuleAsset {
         .instrument(span)
         .await
     }
-}
 
-#[turbo_tasks::value_impl]
-impl EcmascriptModuleAsset {
-    /// Returns the locals module if the module should be split (has re-exports), otherwise self.
-    ///
-    /// The locals module contains only the local bindings and evaluation side effects,
-    /// while re-exports are handled separately by the facade module.
     #[turbo_tasks::function]
-    pub async fn get_locals_if_split(
+    async fn get_split(
         self: Vc<Self>,
+        part: ModulePart,
     ) -> Result<Vc<Box<dyn EcmascriptChunkPlaceable>>> {
-        let should_split = *self.get_exports().split_locals_and_reexports().await?;
-        Ok(if should_split {
-            Vc::upcast(EcmascriptModuleLocalsModule::new(self))
-        } else {
-            Vc::upcast(self)
-        })
-    }
+        // Split if the module has re-exports or mangling that need facade/locals separation
+        let mangle = self.options().await?.mangle_export_names;
+        let should_split = *self
+            .get_exports()
+            .split_locals_and_reexports(mangle)
+            .await?;
 
-    /// Returns the facade module if the module should be split (has re-exports), otherwise self.
-    ///
-    /// The facade module re-exports all exports from the original module, including
-    /// both local bindings (via the locals module) and re-exports from other modules.
-    #[turbo_tasks::function]
-    pub async fn get_facade_if_split(
-        self: Vc<Self>,
-    ) -> Result<Vc<Box<dyn EcmascriptChunkPlaceable>>> {
-        let should_split = *self.get_exports().split_locals_and_reexports().await?;
-        Ok(if should_split {
-            Vc::upcast(EcmascriptModuleFacadeModule::new(
-                Vc::upcast(self),
-                ModulePart::Facade,
-            ))
-        } else {
-            Vc::upcast(self)
+        // Create the facade/locals if needed. turbo_tasks caching ensures
+        // we get the same module instances.
+        Ok(match part {
+            ModulePart::Locals if should_split => {
+                Vc::upcast(EcmascriptModuleLocalsModule::new(self))
+            }
+            _ if should_split => {
+                Vc::upcast(EcmascriptModuleFacadeModule::new(Vc::upcast(self), part))
+            }
+            _ => Vc::upcast(self),
         })
     }
 }
@@ -1787,7 +1776,7 @@ async fn process_parse_result(
                                 .await?
                                 .exports
                                 .iter()
-                                .filter(|(_, e)| matches!(e, export::EsmExport::LocalBinding(_, _)))
+                                .filter(|(_, e)| matches!(e, export::EsmExport::LocalBinding(..)))
                                 .map(|(name, e)| {
                                     if let Some((sym, ctxt)) = export_contexts.get(name) {
                                         Ok((sym.clone(), *ctxt))

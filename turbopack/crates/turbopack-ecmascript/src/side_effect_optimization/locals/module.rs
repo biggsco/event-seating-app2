@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
+use turbo_rcstr::RcStr;
 use turbo_tasks::{ResolvedVc, Vc};
+use turbo_tasks_hash::shorten_to_unique_hashes;
 use turbopack_core::{
     chunk::{
         AsyncModuleInfo, ChunkableModule, ChunkingContext, MergeableModule, MergeableModules,
@@ -24,8 +26,9 @@ use crate::{
     },
     references::{
         async_module::OptionAsyncModule,
-        esm::{EsmExport, EsmExports},
+        esm::{EsmExport, EsmExports, Liveness},
     },
+    side_effect_optimization::facade::module::EcmascriptModuleFacadeModule,
 };
 
 /// A module derived from an original ecmascript module that only contains the
@@ -142,21 +145,44 @@ impl EcmascriptChunkPlaceable for EcmascriptModuleLocalsModule {
         let esm_exports = exports.await?;
         let mut exports = BTreeMap::new();
 
+        // First pass: collect local bindings (without mangled names yet)
+        let mut local_exports: Vec<(RcStr, RcStr, Liveness)> = Vec::new();
         for (name, export) in &esm_exports.exports {
             match export {
                 EsmExport::ImportedBinding(..) | EsmExport::ImportedNamespace(..) => {
                     // not included in locals module
                 }
-                EsmExport::LocalBinding(local_name, liveness) => {
-                    exports.insert(
-                        name.clone(),
-                        EsmExport::LocalBinding(local_name.clone(), *liveness),
-                    );
+                EsmExport::LocalBinding(local_name, liveness, _) => {
+                    local_exports.push((name.clone(), local_name.clone(), *liveness));
                 }
                 EsmExport::Error => {
                     exports.insert(name.clone(), EsmExport::Error);
                 }
             }
+        }
+
+        // Compute mangled names for all exports if enabled
+        let options = self.module.options().await?;
+        let mangled_names: Option<BTreeMap<RcStr, RcStr>> =
+            if options.mangle_export_names && !local_exports.is_empty() {
+                let exports_to_mangle: Vec<_> = local_exports
+                    .iter()
+                    .map(|(name, _, _)| (name.clone(), name.to_string()))
+                    .collect();
+                Some(
+                    shorten_to_unique_hashes(exports_to_mangle, 1)
+                        .into_iter()
+                        .map(|(k, v)| (k, RcStr::from(v)))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+
+        // Second pass: create LocalBinding with mangled names
+        for (name, local_name, liveness) in local_exports {
+            let mangled = mangled_names.as_ref().and_then(|m| m.get(&name).cloned());
+            exports.insert(name, EsmExport::LocalBinding(local_name, liveness, mangled));
         }
 
         let exports = EsmExports {
@@ -190,6 +216,25 @@ impl EcmascriptChunkPlaceable for EcmascriptModuleLocalsModule {
             chunking_context,
             async_module_options,
         ))
+    }
+
+    #[turbo_tasks::function]
+    async fn get_split(
+        self: Vc<Self>,
+        part: ModulePart,
+    ) -> Result<Vc<Box<dyn EcmascriptChunkPlaceable>>> {
+        // When a locals module is asked for its facade, create the corresponding facade.
+        // Since the locals module exists, we know splitting was enabled when the module was
+        // created.
+        let this = self.await?;
+        if let ModulePart::Locals = part {
+            Ok(Vc::upcast(self))
+        } else {
+            Ok(Vc::upcast(EcmascriptModuleFacadeModule::new(
+                Vc::upcast(*this.module),
+                part,
+            )))
+        }
     }
 }
 
