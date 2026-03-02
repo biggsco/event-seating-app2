@@ -198,6 +198,14 @@ pub trait TurboTasksApi: TurboTasksCallApi + Sync + Send {
 
     // Returns true if TurboTasks is configured to track dependencies.
     fn is_tracking_dependencies(&self) -> bool;
+
+    /// Waits until all currently scheduled foreground jobs have completed.
+    /// This includes task executions and their associated aggregation update processing.
+    fn wait_foreground_done(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// Verifies the integrity of the aggregation graph. No-op unless the backend
+    /// is compiled with verification support.
+    fn verify_graph(&self);
 }
 
 /// A wrapper around a value that is unused.
@@ -1101,6 +1109,19 @@ impl<B: Backend + 'static> TurboTasks<B> {
         }
     }
 
+    pub async fn wait_foreground_done(&self) {
+        let listener = self
+            .event_foreground_done
+            .listen_with_note(|| || "wait for foreground done".to_string());
+        if self
+            .currently_scheduled_foreground_jobs
+            .load(Ordering::Acquire)
+            != 0
+        {
+            listener.await;
+        }
+    }
+
     pub async fn stop_and_wait(&self) {
         turbo_tasks_future_scope(self.pin(), async move {
             self.backend.stopping(self);
@@ -1629,6 +1650,12 @@ impl<B: Backend + 'static> TurboTasksApi for TurboTasks<B> {
         })
     }
 
+    fn wait_foreground_done(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            self.wait_foreground_done().await;
+        })
+    }
+
     fn subscribe_to_compilation_events(
         &self,
         event_types: Option<Vec<String>>,
@@ -1638,6 +1665,10 @@ impl<B: Backend + 'static> TurboTasksApi for TurboTasks<B> {
 
     fn is_tracking_dependencies(&self) -> bool {
         self.backend.is_tracking_dependencies()
+    }
+
+    fn verify_graph(&self) {
+        self.backend.verify_graph(self);
     }
 }
 

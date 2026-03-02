@@ -1625,7 +1625,7 @@ impl AggregationUpdateQueue {
                     // STEP 13
                     let has_active_count = ctx.should_track_activeness()
                         && upper.get_activeness().is_some_and(|a| a.active_counter > 0);
-                    let upper_ids = get_uppers(&upper);
+                    let propagation_upper_ids = get_uppers(&upper);
                     drop(upper);
 
                     // STEP 14
@@ -1638,9 +1638,9 @@ impl AggregationUpdateQueue {
 
                     // STEP 15
                     // notify uppers about lost follower
-                    if !upper_ids.is_empty() {
+                    if !propagation_upper_ids.is_empty() {
                         self.push(AggregationUpdateJob::InnerOfUppersLostFollower {
-                            upper_ids,
+                            upper_ids: propagation_upper_ids,
                             lost_follower_id,
                             retry: 0,
                         });
@@ -2913,7 +2913,10 @@ impl TaskIdWithOptionalCount for (TaskId, u32) {
 struct RetryTimeout;
 
 const MAX_YIELD_DURATION: Duration = Duration::from_millis(1);
+// #[cfg(not(feature = "test_aggregation_race"))]
 const MAX_RETRIES: u16 = 60000;
+// #[cfg(feature = "test_aggregation_race")]
+// const MAX_RETRIES: u16 = 100;
 
 /// Retry the passed function for a few milliseconds, while yielding to other threads.
 /// Returns an error if the function was not able to complete and the timeout was reached.
