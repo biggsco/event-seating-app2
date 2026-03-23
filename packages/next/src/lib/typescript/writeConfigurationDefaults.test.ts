@@ -68,7 +68,7 @@ describe('writeConfigurationDefaults()', () => {
              "esnext",
            ],
            "module": "esnext",
-           "moduleResolution": "node",
+           "moduleResolution": "bundler",
            "noEmit": true,
            "plugins": [
              {
@@ -113,12 +113,38 @@ describe('writeConfigurationDefaults()', () => {
 
          	- module was set to esnext (for dynamic import() support)
          	- esModuleInterop was set to true (requirement for SWC / babel)
-         	- moduleResolution was set to node (to match webpack resolution)
+         	- moduleResolution was set to bundler (to match bundler module resolution)
          	- resolveJsonModule was set to true (to match webpack resolution)
          	- isolatedModules was set to true (requirement for SWC / Babel)
          	- jsx was set to react-jsx (next.js uses the React automatic runtime)
        "
       `)
+    })
+
+    it('falls back to moduleResolution "node" when module is "commonjs"', async () => {
+      await writeFile(
+        tsConfigPath,
+        JSON.stringify({
+          compilerOptions: { module: 'commonjs' },
+        }),
+        { encoding: 'utf8' }
+      )
+
+      await writeConfigurationDefaults(
+        ts.version,
+        tsConfigPath,
+        isFirstTimeSetup,
+        hasAppDir,
+        distDir,
+        hasPagesDir,
+        experimentalStrictRouteTypes
+      )
+
+      const tsConfig = JSON.parse(
+        await readFile(tsConfigPath, { encoding: 'utf8' })
+      )
+
+      expect(tsConfig.compilerOptions.moduleResolution).toBe('node')
     })
 
     it('does not warn about disabled strict mode if strict mode was already enabled', async () => {
