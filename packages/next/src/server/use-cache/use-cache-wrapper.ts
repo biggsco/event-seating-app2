@@ -2053,7 +2053,7 @@ export async function cache(
           encodedCacheKeyParts,
           fn,
           timeoutError
-        ).then(result => {
+        ).then((result) => {
           if (result.type === 'cached') {
             const { stream: ignoredStream, pendingCacheResult } = result
 
