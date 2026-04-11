@@ -2053,30 +2053,38 @@ export async function cache(
           encodedCacheKeyParts,
           fn,
           timeoutError
-        ).then((result) => {
-          if (result.type === 'cached') {
-            const { stream: ignoredStream, pendingCacheResult } = result
+        )
+          .then((result) => {
+            if (result.type === 'cached') {
+              const { stream: ignoredStream, pendingCacheResult } = result
 
-            const savedCacheResult = saveToResumeDataCache(
-              prerenderResumeDataCache,
-              serializedCacheKey,
-              pendingCacheResult
-            )
-
-            if (cacheHandler) {
-              saveToCacheHandler(
-                cacheHandler,
-                workStore,
-                id,
+              const savedCacheResult = saveToResumeDataCache(
+                prerenderResumeDataCache,
                 serializedCacheKey,
-                savedCacheResult,
-                rootParams
+                pendingCacheResult
               )
-            }
 
-            ignoredStream.cancel()
-          }
-        })
+              if (cacheHandler) {
+                saveToCacheHandler(
+                  cacheHandler,
+                  workStore,
+                  id,
+                  serializedCacheKey,
+                  savedCacheResult,
+                  rootParams
+                )
+              }
+
+              ignoredStream.cancel()
+            }
+          })
+          .catch((error) => {
+            debug?.(
+              'background cache revalidation failed for',
+              cacheHandlerKey,
+              error
+            )
+          })
       }
     }
   }
