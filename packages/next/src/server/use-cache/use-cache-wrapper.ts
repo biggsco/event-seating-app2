@@ -2039,7 +2039,7 @@ export async function cache(
         // If this is stale, and we're not in a prerender (i.e. this is
         // dynamic render), then we should warm up the cache with a fresh
         // revalidated entry.
-        const result = await generateCacheEntry(
+        generateCacheEntry(
           workStore,
           // The background revalidation preserves the outer store for reading
           // (e.g. implicitTags) but skips propagation of cache life and tags
@@ -2054,29 +2054,37 @@ export async function cache(
           fn,
           timeoutError
         )
+          .then((result) => {
+            if (result.type === 'cached') {
+              const { stream: ignoredStream, pendingCacheResult } = result
 
-        if (result.type === 'cached') {
-          const { stream: ignoredStream, pendingCacheResult } = result
+              const savedCacheResult = saveToResumeDataCache(
+                prerenderResumeDataCache,
+                serializedCacheKey,
+                pendingCacheResult
+              )
 
-          const savedCacheResult = saveToResumeDataCache(
-            prerenderResumeDataCache,
-            serializedCacheKey,
-            pendingCacheResult
-          )
+              if (cacheHandler) {
+                saveToCacheHandler(
+                  cacheHandler,
+                  workStore,
+                  id,
+                  serializedCacheKey,
+                  savedCacheResult,
+                  rootParams
+                )
+              }
 
-          if (cacheHandler) {
-            saveToCacheHandler(
-              cacheHandler,
-              workStore,
-              id,
-              serializedCacheKey,
-              savedCacheResult,
-              rootParams
+              ignoredStream.cancel()
+            }
+          })
+          .catch((error) => {
+            debug?.(
+              'background cache revalidation failed for',
+              cacheHandlerKey,
+              error
             )
-          }
-
-          await ignoredStream.cancel()
-        }
+          })
       }
     }
   }
