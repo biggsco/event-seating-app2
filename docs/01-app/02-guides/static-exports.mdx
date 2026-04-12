@@ -146,6 +146,200 @@ export default function Page() {
 }
 ```
 
+### App Router Dynamic Routes
+
+When [Cache Components](/docs/app/getting-started/caching) are enabled, dynamic routes in the App Router can use `output: 'export'` without enumerating every param in [`generateStaticParams`](/docs/app/api-reference/functions/generate-static-params).
+
+```js filename="next.config.js"
+/** @type {import('next').NextConfig} */
+const nextConfig = {
+  output: 'export',
+  cacheComponents: true,
+}
+
+module.exports = nextConfig
+```
+
+#### How it works
+
+During `next build`, Next.js uses [vary params](/docs/app/api-reference/functions/generate-static-params) to determine which parts of each route depend on which dynamic params. It then renders a fallback shell per dynamic route:
+
+- **Param-independent layouts and components** (those that don't read the dynamic param) render fully as Server Components at build time.
+- **Param-dependent boundaries** suspend at the nearest [Suspense boundary](/docs/app/api-reference/components/suspense), showing your `loading.tsx` or `<Suspense fallback>` UI.
+
+For `output: 'export'`, the most ergonomic shape is a shared Server Component shell with a Client Component leaf for paths you did not prerender with `generateStaticParams`. Wrap that client leaf in a Suspense boundary so the fallback shell can show meaningful loading UI:
+
+```tsx filename="app/blog/[slug]/page.tsx" switcher
+import { Suspense } from 'react'
+import { BlogPostClient } from './blog-post-client'
+
+export default function Page() {
+  return (
+    <main>
+      <Sidebar /> {/* Renders fully in the shell (doesn't read slug) */}
+      <Suspense fallback={<PostSkeleton />}>
+        <BlogPostClient />
+      </Suspense>
+    </main>
+  )
+}
+```
+
+```jsx filename="app/blog/[slug]/page.js" switcher
+import { Suspense } from 'react'
+import { BlogPostClient } from './blog-post-client'
+
+export default function Page() {
+  return (
+    <main>
+      <Sidebar /> {/* Renders fully in the shell (doesn't read slug) */}
+      <Suspense fallback={<PostSkeleton />}>
+        <BlogPostClient />
+      </Suspense>
+    </main>
+  )
+}
+```
+
+```tsx filename="app/blog/[slug]/blog-post-client.tsx" switcher
+'use client'
+
+import { useParams } from 'next/navigation'
+
+export function BlogPostClient() {
+  const { slug } = useParams<{ slug: string }>()
+
+  return <Post slug={slug} />
+}
+```
+
+```jsx filename="app/blog/[slug]/blog-post-client.js" switcher
+'use client'
+
+import { useParams } from 'next/navigation'
+
+export function BlogPostClient() {
+  const { slug } = useParams()
+
+  return <Post slug={slug} />
+}
+```
+
+> **Good to know**: A Suspense boundary lets Next.js emit the fallback shell at build time, but it does not create a runtime server request later. For unknown params in `output: 'export'`, request-specific data must still cross into a Client Component.
+
+#### Combining with `generateStaticParams`
+
+If you export `generateStaticParams`, the returned params are fully prerendered at build time, which lets you keep using Server Components at build time for those known paths. Any other param values fall back to the shared shell. In other words, the same route can use both fully prerendered params and fallback-rendered unknown params:
+
+```tsx filename="app/blog/[slug]/page.tsx"
+// These slugs get full static HTML at build time
+export function generateStaticParams() {
+  return [{ slug: 'hello-world' }, { slug: 'getting-started' }]
+}
+```
+
+If multiple dynamic route patterns share the same static prefix, fallback matching follows the same specificity rules as the App Router:
+
+- Static segments are matched before dynamic segments.
+- Dynamic segments are matched before catch-all segments.
+- Catch-all segments are matched before optional catch-all segments.
+
+For example, `/docs/[section]/[page]` is matched before `/docs/[...slug]`, so `/docs/api/reference` uses the more specific route while `/docs/guides/export/fallback` still falls through to the catch-all route.
+
+#### Static host configuration
+
+To serve unenumerated params on a static host, configure the host's 404 or error document to serve `_fallback.html` from the export output for document navigations:
+
+| Host            | Configuration                                      |
+| --------------- | -------------------------------------------------- |
+| Nginx           | `try_files $uri $uri.html $uri/ /_fallback.html`   |
+| Apache          | `ErrorDocument 404 /_fallback.html`                |
+| S3 + CloudFront | Custom error response: 403/404 → `/_fallback.html` |
+| GitHub Pages    | Copy `_fallback.html` to `404.html`                |
+
+When a user visits an unenumerated route, the host serves `_fallback.html`. The Next.js client router then discovers the correct fallback shell and renders the page with param-dependent content loading on the client.
+
+When your host supports it, prefer rewriting only document navigations to `_fallback.html`. Internal Next.js data requests such as missing `*.txt` and `*.json` fallback artifacts should stay normal 404s instead of being rewritten to HTML. This keeps the critical path shorter and avoids turning an internal probe into an extra HTML response.
+
+For example, on Nginx you can preserve 404s for missing data assets while still rewriting document navigations:
+
+```nginx filename="nginx.conf"
+location ~ \.(txt|json)$ {
+  try_files $uri =404;
+}
+
+location / {
+  try_files $uri $uri.html $uri/ /_fallback.html;
+}
+```
+
+If your host can only apply one broad catch-all rewrite, `/_fallback.html` will still work, but missing internal data requests may also be rewritten to HTML. The page will still recover, but you may see extra fallback probes in the network waterfall.
+
+For client-side navigations (clicking a `<Link>`), the fallback shell is prefetched during hover, so navigation is instant.
+
+For example, with App Router dynamic routes, `output: 'export'`, and `cacheComponents: true`, an Nginx config can serve both prerendered files and unknown params like this:
+
+```nginx filename="nginx.conf"
+server {
+  listen 80;
+  server_name acme.com;
+
+  root /var/www/out;
+
+  location / {
+    # Serve prerendered files when they exist. Otherwise fall back to the
+    # export bootstrap document so the client router can recover the route.
+    try_files $uri $uri.html $uri/ /_fallback.html;
+  }
+
+  location = /_fallback.html {
+    internal;
+  }
+}
+```
+
+With `trailingSlash: true`, the same config works because prerendered routes are emitted as `/route/index.html` and unknown paths still fall back to `/_fallback.html`. With `trailingSlash: false`, keep the `try_files $uri $uri.html $uri/ /_fallback.html;` order so prerendered flat files are served before the fallback bootstrap.
+
+#### Deployment tips
+
+- **S3 + CloudFront**: If your S3 origin returns `403` for missing files, configure CloudFront custom error responses for both `403` and `404` to serve `/_fallback.html`. Use a `200` response code if you want SPA-style hard navigations for unknown params.
+- **GitHub Pages**: Keep `_fallback.html` as the canonical export artifact, then copy it to `404.html` as part of your deploy step. GitHub Pages uses `404.html` as its static fallback entrypoint.
+- **First paint**: `/_fallback.html` is a bootstrap document, not the final page. The first meaningful UI should come from the resolved fallback route shell, so prefer neutral loading states over route-specific content in that phase.
+
+#### Server and client boundaries
+
+Fallback routes in `output: 'export'` do not have a runtime server request. For unenumerated paths, request-specific APIs and unresolved fallback params are only available on the client.
+
+Move long-tail fallback content into Client Components if it depends on:
+
+- `await params` for values that were not returned from `generateStaticParams`
+- `searchParams`
+- `headers()`
+- `cookies()`
+- `connection()`
+
+Synchronous platform IO such as `Date.now()`, `Math.random()`, and `crypto.randomUUID()` still follows the normal Cache Components rules. If you want to prerender those values into static output, wrap the read in `use cache`:
+
+```tsx filename="app/page.tsx"
+async function getBuildTimeValue() {
+  'use cache'
+
+  return Date.now()
+}
+
+export default async function Page() {
+  return <p>{await getBuildTimeValue()}</p>
+}
+```
+
+> **Good to know**:
+>
+> - Param-dependent content for fallback routes renders on the client, so use client-side fetching patterns like `fetch`, SWR, or React Query in those parts of the tree.
+> - Prefer `generateStaticParams` for SEO-critical or frequently visited routes, then let other paths use the export fallback shell.
+> - Direct requests for unenumerated params may initially return a 404 status from the static host before the fallback shell loads. SEO-sensitive pages should be listed in `generateStaticParams`.
+> - This mode does not provide ISR. Rebuilding is still required to promote a fallback path to a fully prerendered page.
+> - Route names starting with `__fallback` are reserved and cannot be used with this feature.
+
 </AppOnly>
 
 <PagesOnly>
@@ -278,7 +472,6 @@ Features that require a Node.js server, or dynamic logic that cannot be computed
 <AppOnly>
 
 - [Dynamic Routes](/docs/app/api-reference/file-conventions/dynamic-routes) with `dynamicParams: true`
-- [Dynamic Routes](/docs/app/api-reference/file-conventions/dynamic-routes) without `generateStaticParams()`
 - [Route Handlers](/docs/app/api-reference/file-conventions/route) that rely on Request
 - [Cookies](/docs/app/api-reference/functions/cookies)
 - [Rewrites](/docs/app/api-reference/config/next-config-js/rewrites)

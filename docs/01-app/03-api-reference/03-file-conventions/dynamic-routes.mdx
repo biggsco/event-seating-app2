@@ -150,7 +150,7 @@ When using [Cache Components](/docs/app/getting-started/caching) with dynamic ro
 
 Without `generateStaticParams`, param values are unknown during prerendering, making params runtime data. You must wrap param access in `<Suspense>` boundaries to provide fallback UI.
 
-With `generateStaticParams`, you provide sample param values that can be used at build time. The build process validates that dynamic content and other runtime APIs are correctly handled, then generates static HTML files for the samples. Pages rendered with runtime params are saved to disk after a successful first request.
+With `generateStaticParams`, you provide sample param values that can be used at build time. The build process validates that dynamic content and other runtime APIs are correctly handled, then generates static HTML files for the samples. On server deployments, pages rendered with runtime params are saved to disk after a successful first request. With [`output: 'export'`](/docs/app/guides/static-exports), unknown params instead use the export fallback shell and continue rendering on the client until you rebuild.
 
 The sections below demonstrate both patterns.
 
@@ -159,6 +159,8 @@ The sections below demonstrate both patterns.
 All params are runtime data. Param access must be wrapped by Suspense fallback UI. Next.js generates a static shell at build time, and content loads on each request.
 
 > **Good to know**: You can also use [`loading.tsx`](/docs/app/api-reference/file-conventions/loading) for page-level fallback UI.
+
+> **Good to know**: When using [`output: 'export'`](/docs/app/guides/static-exports), the component that consumes unknown params should typically be a Client Component. That keeps the shared shell static while the long-tail route resolves on the client.
 
 ```tsx filename="app/blog/[slug]/page.tsx"
 import { Suspense } from 'react'
@@ -194,6 +196,8 @@ async function Content({ slug }: { slug: string }) {
 Provide params ahead of time to prerender pages at build time. You can prerender all routes or a subset depending on your needs.
 
 During the build process, the route is executed with each sample param to collect the HTML result. If dynamic content or runtime data are accessed incorrectly, the build will fail.
+
+When multiple dynamic route patterns overlap, matching still follows normal App Router specificity. For example, `/docs/[section]/[page]` is matched before `/docs/[...slug]`.
 
 ```tsx filename="app/blog/[slug]/page.tsx" highlight={3-5,8,19}
 import { Suspense } from 'react'
@@ -288,6 +292,16 @@ async function PrivatePost({ slug }: { slug: string }) {
   // ... fetch and render private post using token for auth
 }
 ```
+
+When using [`output: 'export'`](/docs/app/guides/static-exports) for App Router dynamic routes with `cacheComponents: true`, `generateStaticParams` is optional. Next.js emits a shared fallback shell for the dynamic route, prerenders any param-independent layouts or Server Components at build time, and resolves param-dependent content on the client. If you still export `generateStaticParams`, those params are fully prerendered so you can keep using Server Components at build time for the paths you know ahead of time, and the rest use the fallback shell. The same route can do both at once: prerender the params you return and fall back for the params you do not return.
+
+For the best ergonomics in `output: 'export'`:
+
+- Keep shared layout and shell content in Server Components.
+- Move param reads and request-specific data for paths you did not prerender into Client Components.
+- Use Suspense to show loading UI while the client resolves those paths.
+
+> **Good to know**: In `output: 'export'`, a Suspense boundary makes the shell prerenderable, but it does not create a runtime server request. Unknown params still need a Client Component boundary if they depend on request-time data.
 
 ## Examples
 

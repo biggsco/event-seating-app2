@@ -31,12 +31,17 @@ import {
 import { callServer } from '../../app-call-server'
 import { findSourceMapURL } from '../../app-find-source-map-url'
 import {
+  fillInFallbackFlightData,
   normalizeFlightData,
   prepareFlightRouterStateForRequest,
   type NormalizedFlightData,
 } from '../../flight-data-helpers'
 import { setCacheBustingSearchParam } from './set-cache-busting-search-param'
 import { urlToUrlWithoutFlightMarker } from '../../route-params'
+import {
+  fetchOutputExportFallbackResponse,
+  getCachedOutputExportFallbackRequestUrl,
+} from '../../output-export-fallback'
 import type { NormalizedSearch } from '../segment-cache/cache-key'
 import { getDeploymentId } from '../../../shared/lib/deployment-id'
 import { getNavigationBuildId } from '../../navigation-build-id'
@@ -81,6 +86,7 @@ type SpaFetchServerResponseResult = {
   flightData: NormalizedFlightData[]
   canonicalUrl: URL
   renderedSearch: NormalizedSearch
+  outputExportFallbackBasePath: string | null
   couldBeIntercepted: boolean
   supportsPerSegmentPrefetching: boolean
   postponed: boolean
@@ -166,6 +172,8 @@ export async function fetchServerResponse(
   const originalUrl = url
 
   try {
+    let usedCachedOutputExportFallback = false
+    let outputExportFallbackBasePath: string | null = null
     if (process.env.NODE_ENV === 'production') {
       if (process.env.__NEXT_CONFIG_OUTPUT === 'export') {
         // In "output: export" mode, we can't rely on headers to distinguish
@@ -177,6 +185,10 @@ export async function fetchServerResponse(
         } else {
           url.pathname += '.txt'
         }
+
+        if (getCachedOutputExportFallbackRequestUrl(url) !== null) {
+          usedCachedOutputExportFallback = true
+        }
       }
     }
 
@@ -185,8 +197,10 @@ export async function fetchServerResponse(
     // TODO: Remove this check once the old PPR flag is removed
     const isLegacyPPR =
       process.env.__NEXT_PPR && !process.env.__NEXT_CACHE_COMPONENTS
-    const shouldImmediatelyDecode = !isLegacyPPR
-    const res = await createFetch<NavigationFlightResponse>(
+    const shouldImmediatelyDecode =
+      !isLegacyPPR && process.env.__NEXT_CONFIG_OUTPUT !== 'export'
+    let usedOutputExportFallback = false
+    let res = await createFetch<NavigationFlightResponse>(
       url,
       headers,
       'auto',
@@ -201,12 +215,12 @@ export async function fetchServerResponse(
       notifyOnline()
     }
 
-    const responseUrl = urlToUrlWithoutFlightMarker(new URL(res.url))
-    const canonicalUrl = res.redirected ? responseUrl : originalUrl
+    let responseUrl = urlToUrlWithoutFlightMarker(new URL(res.url))
+    let canonicalUrl = res.redirected ? responseUrl : originalUrl
 
-    const contentType = res.headers.get('content-type') || ''
-    const interception = !!res.headers.get('vary')?.includes(NEXT_URL)
-    const postponed = !!res.headers.get(NEXT_DID_POSTPONE_HEADER)
+    let contentType = res.headers.get('content-type') || ''
+    let interception = !!res.headers.get('vary')?.includes(NEXT_URL)
+    let postponed = !!res.headers.get(NEXT_DID_POSTPONE_HEADER)
     let isFlightResponse = contentType.startsWith(RSC_CONTENT_TYPE_HEADER)
 
     if (process.env.NODE_ENV === 'production') {
@@ -214,6 +228,49 @@ export async function fetchServerResponse(
         if (!isFlightResponse) {
           isFlightResponse = contentType.startsWith('text/plain')
         }
+      }
+    }
+
+    if (
+      process.env.NODE_ENV === 'production' &&
+      process.env.__NEXT_CONFIG_OUTPUT === 'export' &&
+      (!isFlightResponse || !res.ok || !res.body)
+    ) {
+      const fallbackResult = await fetchOutputExportFallbackResponse(
+        originalUrl,
+        {
+          credentials: 'same-origin',
+          headers,
+        }
+      )
+
+      if (fallbackResult !== null) {
+        usedOutputExportFallback = true
+        outputExportFallbackBasePath = fallbackResult.fallbackUrl.pathname
+        const { response: processed, cacheData } = await processFetch(
+          fallbackResult.response
+        )
+
+        res = {
+          ok: processed.ok,
+          redirected: false,
+          headers: processed.headers,
+          body: processed.body,
+          status: processed.status,
+          url: originalUrl.href,
+          flightResponsePromise: null,
+          cacheData: Promise.resolve(cacheData),
+        }
+        responseUrl = originalUrl
+        canonicalUrl = originalUrl
+        contentType = res.headers.get('content-type') || ''
+        interception = !!res.headers.get('vary')?.includes(NEXT_URL)
+        // Static export fallback payloads are partial-by-construction, but
+        // static hosts cannot attach the normal postpone header. Treat them as
+        // partial so Flight decoding accepts the closed stream and the router
+        // keeps the fallback shell suspended until dynamic holes resolve.
+        postponed = true
+        isFlightResponse = true
       }
     }
 
@@ -269,7 +326,15 @@ export async function fetchServerResponse(
       return doMpaNavigation(res.url)
     }
 
-    const normalizedFlightData = normalizeFlightData(flightResponse.f)
+    const normalizedFlightData = normalizeFlightData(
+      usedOutputExportFallback || usedCachedOutputExportFallback
+        ? fillInFallbackFlightData(
+            flightResponse.f,
+            originalUrl.pathname,
+            originalUrl.search as NormalizedSearch
+          )
+        : flightResponse.f
+    )
     if (typeof normalizedFlightData === 'string') {
       return doMpaNavigation(normalizedFlightData)
     }
@@ -290,6 +355,7 @@ export async function fetchServerResponse(
       // header alone. So we need to investigate why the header is sometimes
       // wrong for interception routes.
       renderedSearch: flightResponse.q as NormalizedSearch,
+      outputExportFallbackBasePath,
       couldBeIntercepted: interception,
       supportsPerSegmentPrefetching: flightResponse.S,
       postponed,
@@ -532,6 +598,12 @@ export async function createFetch<T>(
   // search param to it. This should not leak outside of this function, so we
   // track them separately.
   let fetchUrl = new URL(url)
+  if (process.env.__NEXT_CONFIG_OUTPUT === 'export') {
+    const fallbackRequestUrl = getCachedOutputExportFallbackRequestUrl(fetchUrl)
+    if (fallbackRequestUrl !== null) {
+      fetchUrl = fallbackRequestUrl
+    }
+  }
   setCacheBustingSearchParam(fetchUrl, headers)
   let processed = fetch(fetchUrl, fetchOptions).then(processFetch)
   let fetchPromise = processed.then(({ response }) => response)

@@ -22,11 +22,17 @@ import {
 import AppRouter from './components/app-router'
 import type { InitialRSCPayload } from '../shared/lib/app-router-types'
 import { createInitialRouterState } from './components/router-reducer/create-initial-router-state'
+import { processFetch } from './components/router-reducer/fetch-server-response'
 import { MissingSlotContext } from '../shared/lib/app-router-context.shared-runtime'
 import type { StaticIndicatorState } from './dev/hot-reloader/app/hot-reloader-app'
 import { createInitialRSCPayloadFromFallbackPrerender } from './flight-data-helpers'
 import { getDeploymentId } from '../shared/lib/deployment-id'
 import { setNavigationBuildId } from './navigation-build-id'
+import {
+  addOutputExportDataSuffix,
+  fetchOutputExportDataResponse,
+  fetchOutputExportFallbackResponse,
+} from './output-export-fallback'
 
 /// <reference types="react-dom/experimental" />
 
@@ -44,6 +50,12 @@ const instantTestStaticFetch: Promise<Response> | undefined =
   self.__next_instant_test
     ? (self.__next_instant_test as unknown as Promise<Response>)
     : undefined
+
+const hasLockedStaticShell =
+  Boolean(instantTestStaticFetch) ||
+  // @ts-expect-error
+  Boolean(window.__NEXT_CLIENT_RESUME) ||
+  Boolean(window.__NEXT_EXPORT_FALLBACK)
 
 const encoder = new TextEncoder()
 
@@ -73,8 +85,15 @@ declare global {
      */
     __next_r?: string
     __next_f: NextFlight
+    __NEXT_EXPORT_FALLBACK?: boolean
+    __NEXT_EXPORT_ORIGINAL_URL?: string
   }
 }
+
+const outputExportResumeUrl =
+  typeof window !== 'undefined' && window.__NEXT_EXPORT_ORIGINAL_URL
+    ? new URL(window.__NEXT_EXPORT_ORIGINAL_URL, window.location.href)
+    : undefined
 
 function nextServerDataCallback(seg: FlightSegment): void {
   if (seg[0] === 0) {
@@ -128,14 +147,13 @@ function nextServerDataRegisterWriter(ctr: ReadableStreamDefaultController) {
       ctr.enqueue(typeof val === 'string' ? encoder.encode(val) : val)
     })
     if (initialServerDataLoaded && !initialServerDataFlushed) {
-      // Instant Navigation Testing API: don't close or error the inline
-      // Flight stream. The static shell has no inline Flight data, so the
-      // stream is empty. Closing it would cause React to log an error about
-      // missing data. Leaving it open lets React treat any holes as
-      // "still suspended." Hydration uses the separately fetched RSC payload
-      // (self.__next_instant_test), not this stream.
+      // Locked static shells do not have a real inline Flight stream. Closing
+      // or erroring this stream causes React to report a missing-data failure,
+      // but the actual hydration data arrives through a separate fetch
+      // (self.__next_instant_test, __NEXT_CLIENT_RESUME, or export fallback
+      // discovery).
       if (isStreamErrorOrUnfinished(ctr)) {
-        if (!instantTestStaticFetch) {
+        if (!hasLockedStaticShell) {
           ctr.error(
             new Error(
               'The connection to the page was unexpectedly closed, possibly due to the stop button being clicked, loss of Wi-Fi, or an unstable internet connection.'
@@ -155,7 +173,11 @@ function nextServerDataRegisterWriter(ctr: ReadableStreamDefaultController) {
 
 // When `DOMContentLoaded`, we can close all pending writers to finish hydration.
 const DOMContentLoaded = function () {
-  if (initialServerDataWriter && !initialServerDataFlushed) {
+  if (
+    initialServerDataWriter &&
+    !initialServerDataFlushed &&
+    !hasLockedStaticShell
+  ) {
     initialServerDataWriter.close()
     initialServerDataFlushed = true
     initialServerDataBuffer = undefined
@@ -195,10 +217,16 @@ if (process.env.NODE_ENV !== 'production') {
 // truncate a clone at the static stage byte boundary and cache it. We don't
 // know if `l` is present until React decodes the payload, so always tee and
 // cancel the clone if not needed.
+//
+// Skip this for output export fallback boot. In that mode, the inline
+// `__next_f` stream belongs to `_fallback.html`, not the actual route the user
+// requested, so seeding the cache from it can poison the initial route state.
 let initialFlightStreamForCache: ReadableStream<Uint8Array> | null = null
 if (
   process.env.__NEXT_CACHE_COMPONENTS &&
-  process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS
+  process.env.__NEXT_EXPERIMENTAL_CACHED_NAVIGATIONS &&
+  !window.__NEXT_EXPORT_FALLBACK &&
+  !outputExportResumeUrl
 ) {
   const [forReact, forCache] = readable.tee()
   readable = forReact
@@ -221,27 +249,78 @@ if (
 }
 
 let initialServerResponse: Promise<InitialRSCPayload>
+let initialOutputExportFallbackBasePath: string | null = null
+const decodeFallbackPrerenderPayload = async (
+  responsePromise: Promise<Response>,
+  renderedUrl?: URL
+): Promise<InitialRSCPayload> => {
+  const processedResponse = responsePromise
+    .then(processFetch)
+    .then(({ response }) => response)
+  const initialRSCPayload = await createFromFetch<InitialRSCPayload>(
+    processedResponse,
+    {
+      callServer,
+      findSourceMapURL,
+      debugChannel,
+      unstable_allowPartialStream: true,
+    }
+  )
+
+  return createInitialRSCPayloadFromFallbackPrerender(
+    await processedResponse,
+    initialRSCPayload,
+    renderedUrl
+  )
+}
 if (instantTestStaticFetch) {
   // Instant Navigation Testing API: hydrate from the static RSC payload
   // fetch kicked off by an injected <script> tag, instead of the inline
   // Flight data (which is not present in the static shell).
-  initialServerResponse = Promise.resolve(
-    createFromFetch<InitialRSCPayload>(instantTestStaticFetch, {
-      callServer,
-      findSourceMapURL,
-      debugChannel,
-      // The static fetch response is a partial stream (static-only Flight
-      // data with no dynamic content). Allow it to close without error so
-      // React treats dynamic holes as still-suspended rather than
-      // triggering error recovery.
-      unstable_allowPartialStream: true,
-    })
-  ).then(async (initialRSCPayload) => {
-    return createInitialRSCPayloadFromFallbackPrerender(
-      await instantTestStaticFetch,
-      initialRSCPayload
+  initialServerResponse = decodeFallbackPrerenderPayload(
+    Promise.resolve(instantTestStaticFetch)
+  )
+} else if (window.__NEXT_EXPORT_FALLBACK) {
+  // This must be checked before __NEXT_CLIENT_RESUME because
+  // _fallback.html may be based on a PPR shell that also sets
+  // __NEXT_CLIENT_RESUME. In export fallback mode, we always
+  // fetch the correct route's RSC payload from the network.
+  initialServerResponse = (async () => {
+    const renderedUrl = new URL(window.location.href)
+    const fallbackResult = await fetchOutputExportFallbackResponse(
+      renderedUrl,
+      {
+        credentials: 'same-origin',
+      }
     )
-  })
+
+    if (fallbackResult !== null) {
+      initialOutputExportFallbackBasePath = fallbackResult.fallbackUrl.pathname
+      return decodeFallbackPrerenderPayload(
+        Promise.resolve(fallbackResult.response),
+        renderedUrl
+      )
+    }
+
+    const response =
+      (await fetchOutputExportDataResponse(
+        new URL('/_not-found', renderedUrl),
+        {
+          credentials: 'same-origin',
+        }
+      )) ??
+      (await fetch(
+        addOutputExportDataSuffix(new URL('/_not-found', renderedUrl)),
+        {
+          credentials: 'same-origin',
+        }
+      ))
+
+    return decodeFallbackPrerenderPayload(
+      Promise.resolve(response),
+      renderedUrl
+    )
+  })()
 } else if (
   // @ts-expect-error
   window.__NEXT_CLIENT_RESUME
@@ -249,17 +328,11 @@ if (instantTestStaticFetch) {
   const clientResumeFetch: Promise<Response> =
     // @ts-expect-error
     window.__NEXT_CLIENT_RESUME
-  initialServerResponse = Promise.resolve(
-    createFromFetch<InitialRSCPayload>(clientResumeFetch, {
-      callServer,
-      findSourceMapURL,
-      debugChannel,
-    })
-  ).then(async (fallbackInitialRSCPayload) =>
-    createInitialRSCPayloadFromFallbackPrerender(
-      await clientResumeFetch,
-      fallbackInitialRSCPayload
-    )
+  const exportOriginalUrl = outputExportResumeUrl
+  delete window.__NEXT_EXPORT_ORIGINAL_URL
+  initialServerResponse = decodeFallbackPrerenderPayload(
+    clientResumeFetch,
+    exportOriginalUrl
   )
 } else {
   initialServerResponse = createFromReadableStream<InitialRSCPayload>(
@@ -383,6 +456,7 @@ export async function hydrate(
       initialRSCPayload,
       initialFlightStreamForCache,
       location: window.location,
+      outputExportFallbackBasePath: initialOutputExportFallbackBasePath,
     }),
     instrumentationHooks
   )
@@ -402,7 +476,10 @@ export async function hydrate(
     </StrictModeIfEnabled>
   )
 
-  if (document.documentElement.id === '__next_error__') {
+  if (
+    document.documentElement.id === '__next_error__' ||
+    window.__NEXT_EXPORT_FALLBACK
+  ) {
     let element = reactEl
     // Server rendering failed, fall back to client-side rendering
     if (process.env.NODE_ENV !== 'production') {
@@ -415,7 +492,19 @@ export async function hydrate(
       )
     }
 
-    ReactDOMClient.createRoot(appElement, reactRootOptions).render(element)
+    const root = ReactDOMClient.createRoot(appElement, reactRootOptions)
+    root.render(element)
+
+    // Remove the visibility:hidden style injected by _fallback.html to
+    // prevent flashing stale content. MutationObserver fires after React
+    // commits its first render (replaces #__next children).
+    if (window.__NEXT_EXPORT_FALLBACK) {
+      const observer = new MutationObserver(() => {
+        document.getElementById('__next-export-fallback-style')?.remove()
+        observer.disconnect()
+      })
+      observer.observe(appElement, { childList: true })
+    }
   } else {
     React.startTransition(() => {
       ReactDOMClient.hydrateRoot(appElement, reactEl, {
