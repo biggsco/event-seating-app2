@@ -43,15 +43,21 @@ async function TestParams({
   assert.equal('three' in p, false)
   assert.equal(p.three, undefined)
 
-  // We're not allowed to access params not in the samples.
-  ensureThrows(() => p.two)
+  // We're allowed to look at the keys of the params object even if it's missing some values.
+  assert.equal(
+    'two' in p,
+    true,
+    `Expected \`in\` to work for params without samples'`
+  )
+  // We're allowed to look at the keys of the params object even if it's missing some values.
+  assert.deepEqual(
+    Object.keys(p),
+    ['one', 'two'],
+    `Expected proxied params to contain 'one' and 'two'`
+  )
 
-  // TODO: test `in` and iteration
-  // assert.deepStrictEqual(
-  //   { ...p },
-  //   { one: '123', two: '456' },
-  //   `Unexpected value when iterating over params object`
-  // )
+  // We're not allowed to access the values of params that aren't in the samples.
+  ensureThrows(() => p.two)
 
   return null
 }
