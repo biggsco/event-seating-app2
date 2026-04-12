@@ -43,6 +43,237 @@ export function getNextjsVersion(cwd: string): NextjsVersionResult {
   }
 }
 
+/**
+ * Strict-cwd check shared by `codemod upgrade` and `upgrade agents-md`:
+ * `cwd/package.json` must exist and `next` must be resolvable from
+ * `cwd`. No walk-up — monorepo root or wrong subdir both error out.
+ *
+ * Throws a plain `Error` (this module is in the `lib/` layer and
+ * can't import `BadInput`); `bin/` callers rewrap for clean CLI
+ * formatting.
+ */
+export function requireNextProjectDir(cwd: string): string {
+  const resolved = path.resolve(cwd)
+  const pkgJsonPath = path.join(resolved, 'package.json')
+  if (!fs.existsSync(pkgJsonPath)) {
+    throw new Error(
+      `No package.json found at ${resolved}. Run this command from the Next.js app directory.`
+    )
+  }
+  try {
+    require.resolve('next/package.json', { paths: [resolved] })
+  } catch {
+    throw new Error(
+      `Failed to resolve next from ${resolved}. If you're using a monorepo, run this command from the Next.js app directory.`
+    )
+  }
+  return resolved
+}
+
+/**
+ * Returns true when the `next` install resolvable from `projectDir`
+ * ships bundled docs at `node_modules/next/dist/docs/`. False on
+ * pre-16.2 Next.js.
+ */
+export function hasBundledDocs(projectDir: string): boolean {
+  try {
+    const nextPkgPath = require.resolve('next/package.json', {
+      paths: [projectDir],
+    })
+    return isDirectory(path.join(path.dirname(nextPkgPath), 'dist', 'docs'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Marker pair delimiting the Next.js-managed section inside an AGENTS.md file.
+ * Keep in sync with:
+ *   - packages/create-next-app/helpers/generate-agent-files.ts
+ *   - packages/next/src/server/lib/app-info-log.ts
+ */
+export const AGENT_RULES_START_MARKER = '<!-- BEGIN:nextjs-agent-rules -->'
+export const AGENT_RULES_END_MARKER = '<!-- END:nextjs-agent-rules -->'
+
+/**
+ * Markers written by the pre-bundled-docs version of `agents-md`.
+ * Stripped on upsert so projects that ran the old codemod end up with
+ * a single current block instead of two stale-and-current blocks.
+ */
+const LEGACY_AGENT_RULES_START_MARKER = '<!-- NEXT-AGENTS-MD-START -->'
+const LEGACY_AGENT_RULES_END_MARKER = '<!-- NEXT-AGENTS-MD-END -->'
+
+function buildAgentRulesBlock(): string {
+  return `${AGENT_RULES_START_MARKER}
+# This is NOT the Next.js you know
+
+This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in \`node_modules/next/dist/docs/\` before writing any code. Heed deprecation notices.
+${AGENT_RULES_END_MARKER}`
+}
+
+const CLAUDE_MD_CONTENT = `@AGENTS.md\n`
+
+export type BundledDocsFileAction =
+  | 'created'
+  | 'updated'
+  | 'unchanged'
+  | 'skipped'
+
+export interface BundledDocsWriteResult {
+  agentsMdPath: string
+  claudeMdPath: string
+  agentsMd: BundledDocsFileAction
+  claudeMd: BundledDocsFileAction
+}
+
+/**
+ * Write the create-next-app-style agent rules into `projectDir`,
+ * respecting whichever file the user already uses:
+ *
+ *   - `AGENTS.md` exists → upsert into it, leave `CLAUDE.md` alone.
+ *   - `CLAUDE.md` exists (but not `AGENTS.md`) → upsert into it.
+ *   - Neither exists → create both (`AGENTS.md` + `CLAUDE.md` with
+ *     `@AGENTS.md` import), matching `create-next-app`.
+ *
+ * Upserts preserve content outside the marker block. Idempotent: a
+ * file already containing the canonical block is reported as
+ * `unchanged`. The two-file create branch is not atomic — if the
+ * second write fails, re-running recovers.
+ */
+export function writeBundledDocsAgentFiles(
+  projectDir: string
+): BundledDocsWriteResult {
+  const agentsMdPath = path.join(projectDir, 'AGENTS.md')
+  const claudeMdPath = path.join(projectDir, 'CLAUDE.md')
+  const block = buildAgentRulesBlock()
+
+  const agentsMdExists = fs.existsSync(agentsMdPath)
+  const claudeMdExists = fs.existsSync(claudeMdPath)
+
+  if (agentsMdExists) {
+    return {
+      agentsMdPath,
+      claudeMdPath,
+      agentsMd: upsertFile(agentsMdPath, block),
+      claudeMd: 'skipped',
+    }
+  }
+
+  if (claudeMdExists) {
+    return {
+      agentsMdPath,
+      claudeMdPath,
+      agentsMd: 'skipped',
+      claudeMd: upsertFile(claudeMdPath, block),
+    }
+  }
+
+  // Neither file exists — scaffold both, create-next-app style.
+  fs.writeFileSync(agentsMdPath, block + '\n', 'utf-8')
+  fs.writeFileSync(claudeMdPath, CLAUDE_MD_CONTENT, 'utf-8')
+  return {
+    agentsMdPath,
+    claudeMdPath,
+    agentsMd: 'created',
+    claudeMd: 'created',
+  }
+}
+
+/**
+ * Upsert the canonical agent-rules block into an existing file and return
+ * whether the file actually changed.
+ */
+function upsertFile(filePath: string, block: string): BundledDocsFileAction {
+  const existing = fs.readFileSync(filePath, 'utf-8')
+  const updated = upsertAgentRulesBlock(existing, block)
+  if (updated === existing) {
+    return 'unchanged'
+  }
+  fs.writeFileSync(filePath, updated, 'utf-8')
+  return 'updated'
+}
+
+/**
+ * Detect the predominant line-ending style in `content`. Returns
+ * `'\r\n'` if any CRLF is present, `'\n'` otherwise. Used to keep
+ * upserts from introducing mixed EOLs into Windows CRLF files.
+ */
+function detectEol(content: string): '\r\n' | '\n' {
+  return /\r\n/.test(content) ? '\r\n' : '\n'
+}
+
+/** Convert all line endings in `s` to `eol`. */
+function normalizeEol(s: string, eol: '\r\n' | '\n'): string {
+  return s.replace(/\r?\n/g, eol)
+}
+
+/**
+ * Upsert the canonical agent-rules block into `existing`. Replaces
+ * the block between markers if present, otherwise appends. Idempotent:
+ * if the block is already there verbatim, returns `existing`
+ * unchanged. Also strips any leftover legacy `NEXT-AGENTS-MD-*` block.
+ * Preserves the existing file's EOL style (CRLF or LF) to avoid mixed
+ * line endings on Windows.
+ */
+function upsertAgentRulesBlock(existing: string, block: string): string {
+  const eol = detectEol(existing)
+  const normalizedBlock = normalizeEol(block, eol)
+
+  existing = stripLegacyAgentRulesBlock(existing, eol)
+
+  const startIdx = existing.indexOf(AGENT_RULES_START_MARKER)
+  const endIdx = existing.indexOf(AGENT_RULES_END_MARKER)
+
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const before = existing.slice(0, startIdx)
+    const after = existing.slice(endIdx + AGENT_RULES_END_MARKER.length)
+    const replaced = before + normalizedBlock + after
+    return replaced === existing ? existing : replaced
+  }
+
+  const separator =
+    existing.length === 0 || /\r?\n$/.test(existing) ? eol : eol + eol
+  return existing + separator + normalizedBlock + eol
+}
+
+/**
+ * Strip all legacy `NEXT-AGENTS-MD-*` blocks along with the whitespace
+ * surrounding them. Loops until none remain. `eol` matches the
+ * surrounding file so the re-joined seam stays consistent on Windows.
+ */
+function stripLegacyAgentRulesBlock(
+  existing: string,
+  eol: '\r\n' | '\n' = '\n'
+): string {
+  while (true) {
+    const startIdx = existing.indexOf(LEGACY_AGENT_RULES_START_MARKER)
+    if (startIdx === -1) return existing
+    const endIdx = existing.indexOf(LEGACY_AGENT_RULES_END_MARKER, startIdx)
+    if (endIdx === -1) return existing
+
+    // Expand the slice outward to swallow leading/trailing whitespace so
+    // we don't leave a stray blank line where the block used to be.
+    let cutStart = startIdx
+    while (cutStart > 0 && /\s/.test(existing[cutStart - 1])) {
+      cutStart--
+    }
+    let cutEnd = endIdx + LEGACY_AGENT_RULES_END_MARKER.length
+    while (cutEnd < existing.length && /\s/.test(existing[cutEnd])) {
+      cutEnd++
+    }
+
+    const before = existing.slice(0, cutStart)
+    const after = existing.slice(cutEnd)
+
+    // Re-join with a single blank line if both sides have content, so we
+    // don't accidentally fuse the surrounding paragraphs.
+    existing =
+      before.length > 0 && after.length > 0
+        ? before + eol + eol + after
+        : before + after
+  }
+}
+
 function versionToGitHubTag(version: string): string {
   return version.startsWith('v') ? version : `v${version}`
 }

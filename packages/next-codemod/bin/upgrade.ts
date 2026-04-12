@@ -17,6 +17,11 @@ import {
 } from '../lib/handle-package'
 import { runTransform } from './transform'
 import { onCancel, TRANSFORMER_INQUIRER_CHOICES } from '../lib/utils'
+import {
+  requireNextProjectDir,
+  hasBundledDocs,
+  writeBundledDocsAgentFiles,
+} from '../lib/agents-md'
 import { BadInput } from './shared'
 
 type PackageManager = 'pnpm' | 'npm' | 'yarn' | 'bun'
@@ -114,10 +119,22 @@ export async function runUpgrade(
   options: { verbose: boolean }
 ): Promise<void> {
   const { verbose } = options
-  const appPackageJsonPath = path.resolve(cwd, 'package.json')
+
+  // Validate `cwd` once at the top: must have `package.json` and a
+  // resolvable `next` install. Shared with `upgrade agents-md` via
+  // `requireNextProjectDir`, which throws a plain `Error` that we
+  // rewrap as `BadInput` for clean CLI formatting.
+  let projectDir: string
+  try {
+    projectDir = requireNextProjectDir(cwd)
+  } catch (err) {
+    throw new BadInput((err as Error).message)
+  }
+
+  const appPackageJsonPath = path.join(projectDir, 'package.json')
   let appPackageJson = JSON.parse(fs.readFileSync(appPackageJsonPath, 'utf8'))
 
-  const installedNextVersion = getInstalledNextVersion()
+  const installedNextVersion = getInstalledNextVersion(projectDir)
 
   // Resolve semantic keywords to npm version queries
   const resolvedRevision = resolveSemanticRevision(
@@ -422,24 +439,34 @@ export async function runUpgrade(
 
   warnDependenciesOutOfRange(appPackageJson, versionMapping)
 
+  // Scaffold `AGENTS.md` + `CLAUDE.md` when the upgraded Next.js
+  // ships bundled docs. Same fast path `upgrade agents-md` runs, so
+  // upgrading picks up the agent rules as a side effect.
+  if (hasBundledDocs(projectDir)) {
+    const result = writeBundledDocsAgentFiles(projectDir)
+    const touched: string[] = []
+    if (result.agentsMd === 'created' || result.agentsMd === 'updated') {
+      touched.push('AGENTS.md')
+    }
+    if (result.claudeMd === 'created' || result.claudeMd === 'updated') {
+      touched.push('CLAUDE.md')
+    }
+    if (touched.length > 0) {
+      console.log(
+        `${pc.green('✔')} Agent rules scaffolded in ${pc.bold(touched.join(' and '))} at ${pc.cyan(projectDir)}.`
+      )
+    }
+  }
+
   endMessage(targetNextVersion)
 }
 
-function getInstalledNextVersion(): string {
-  try {
-    return require(
-      require.resolve('next/package.json', {
-        paths: [cwd],
-      })
-    ).version
-  } catch (error) {
-    throw new BadInput(
-      `Failed to get the installed Next.js version at "${cwd}".\nIf you're using a monorepo, please run this command from the Next.js app directory.`,
-      {
-        cause: error,
-      }
-    )
-  }
+function getInstalledNextVersion(projectDir: string): string {
+  // `projectDir` has already been validated by `requireNextProjectDir`,
+  // so the resolve is guaranteed to succeed — this is just the version
+  // read.
+  return require(require.resolve('next/package.json', { paths: [projectDir] }))
+    .version
 }
 
 function getInstalledReactVersion(): string {

@@ -59,9 +59,13 @@ npx create-next-app@canary --no-agents-md
 
 ### Existing projects
 
-Ensure you are on Next.js `v16.2.0-canary.37` or later, then add the following files to the root of your project.
+On Next.js `v16.2.0-canary.37` or later, run the codemod from your Next.js app directory (in a monorepo, the sub-package that declares `next`):
 
-`AGENTS.md` contains the instructions that agents will read:
+```bash
+npx @next/codemod@canary upgrade agents-md
+```
+
+`codemod upgrade` also runs this scaffold as a post-upgrade step. The codemod upserts into an existing `AGENTS.md` or `CLAUDE.md`, or creates both if neither exists:
 
 ```md filename="AGENTS.md"
 <!-- BEGIN:nextjs-agent-rules -->
@@ -73,22 +77,20 @@ This version has breaking changes — APIs, conventions, and file structure may 
 <!-- END:nextjs-agent-rules -->
 ```
 
-`CLAUDE.md` uses the `@` import syntax to include `AGENTS.md`, so [Claude Code](https://docs.anthropic.com/en/docs/claude-code) users get the same instructions without duplicating content:
-
 ```md filename="CLAUDE.md"
 @AGENTS.md
 ```
 
+You can also add the block by hand with the exact content above.
+
 <details>
 <summary>For earlier versions</summary>
 
-On version 16.1 and earlier, use the codemod to generate these files automatically:
+On version 16.1 and earlier, use the legacy `agents-md` command, which downloads the docs to `.next-docs/` in the project root:
 
 ```bash
-npx @next/codemod@latest agents-md
+npx @next/codemod@canary agents-md
 ```
-
-The codemod outputs the bundled docs to `.next-docs/` in the project root instead of `node_modules/next/dist/docs/`, and the generated agent files will point to that directory.
 
 </details>
 
