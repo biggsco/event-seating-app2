@@ -230,84 +230,96 @@ impl EcmascriptInputTransform {
             }
             EcmascriptInputTransform::PresetEnv(env, preset_env_config) => {
                 let versions = env.runtime_versions().await?;
-                let extra = preset_env_config.await?;
 
-                let mode = match extra.mode.as_deref() {
-                    Some("usage") => Some(preset_env::Mode::Usage),
-                    Some("entry") => Some(preset_env::Mode::Entry),
-                    _ => None,
-                };
+                // When browserslist-rs can't resolve any browser versions (e.g.
+                // its bundled caniuse data is older than the JS-side caniuse-lite),
+                // all version fields are None and is_any_target() returns true.
+                // In that case, skip preset-env transforms entirely: the unresolved
+                // browsers are newer than what the database knows, so they certainly
+                // support all modern features. This matches Babel/SWC's behavior
+                // for unknown versions (see swc-project/swc#11457).
+                if versions.is_any_target() {
+                    helpers
+                } else {
+                    let extra = preset_env_config.await?;
 
-                let core_js = extra.core_js.as_ref().and_then(|v| {
-                    let parts: Vec<&str> = v.split('.').collect();
-                    Some(preset_env::Version {
-                        major: parts.first()?.parse().ok()?,
-                        minor: parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
-                        patch: parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
-                    })
-                });
+                    let mode = match extra.mode.as_deref() {
+                        Some("usage") => Some(preset_env::Mode::Usage),
+                        Some("entry") => Some(preset_env::Mode::Entry),
+                        _ => None,
+                    };
 
-                let skip = extra
-                    .skip
-                    .as_ref()
-                    .map(|v| v.iter().map(|s| Atom::from(s.as_str())).collect())
-                    .unwrap_or_default();
+                    let core_js = extra.core_js.as_ref().and_then(|v| {
+                        let parts: Vec<&str> = v.split('.').collect();
+                        Some(preset_env::Version {
+                            major: parts.first()?.parse().ok()?,
+                            minor: parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
+                            patch: parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
+                        })
+                    });
 
-                let parse_feature_or_module = |s: &str| -> FeatureOrModule {
-                    if let Ok(feature) = s.parse::<Feature>() {
-                        FeatureOrModule::Feature(feature)
-                    } else {
-                        FeatureOrModule::CoreJsModule(s.to_string())
+                    let skip = extra
+                        .skip
+                        .as_ref()
+                        .map(|v| v.iter().map(|s| Atom::from(s.as_str())).collect())
+                        .unwrap_or_default();
+
+                    let parse_feature_or_module = |s: &str| -> FeatureOrModule {
+                        if let Ok(feature) = s.parse::<Feature>() {
+                            FeatureOrModule::Feature(feature)
+                        } else {
+                            FeatureOrModule::CoreJsModule(s.to_string())
+                        }
+                    };
+
+                    let include: Vec<FeatureOrModule> = extra
+                        .include
+                        .as_ref()
+                        .map(|v| v.iter().map(|s| parse_feature_or_module(s)).collect())
+                        .unwrap_or_default();
+
+                    // Disable some ancient ES3 transforms; ReservedWords breaks resolving of
+                    // some ident references.
+                    let mut exclude: Vec<FeatureOrModule> = vec![
+                        FeatureOrModule::Feature(Feature::ReservedWords),
+                        FeatureOrModule::Feature(Feature::MemberExpressionLiterals),
+                        FeatureOrModule::Feature(Feature::PropertyLiterals),
+                    ];
+                    if let Some(user_exclude) = &extra.exclude {
+                        for s in user_exclude {
+                            exclude.push(parse_feature_or_module(s));
+                        }
                     }
-                };
 
-                let include: Vec<FeatureOrModule> = extra
-                    .include
-                    .as_ref()
-                    .map(|v| v.iter().map(|s| parse_feature_or_module(s)).collect())
-                    .unwrap_or_default();
+                    let config = swc_core::ecma::preset_env::EnvConfig::from(
+                        swc_core::ecma::preset_env::Config {
+                            targets: Some(Targets::Versions(*versions)),
+                            mode,
+                            core_js,
+                            skip,
+                            include,
+                            exclude,
+                            shipped_proposals: extra.shipped_proposals.unwrap_or(false),
+                            force_all_transforms: extra.force_all_transforms.unwrap_or(false),
+                            debug: extra.debug.unwrap_or(false),
+                            loose: extra.loose.unwrap_or(false),
+                            ..Default::default()
+                        },
+                    );
 
-                // Disable some ancient ES3 transforms; ReservedWords breaks resolving of
-                // some ident references.
-                let mut exclude: Vec<FeatureOrModule> = vec![
-                    FeatureOrModule::Feature(Feature::ReservedWords),
-                    FeatureOrModule::Feature(Feature::MemberExpressionLiterals),
-                    FeatureOrModule::Feature(Feature::PropertyLiterals),
-                ];
-                if let Some(user_exclude) = &extra.exclude {
-                    for s in user_exclude {
-                        exclude.push(parse_feature_or_module(s));
-                    }
+                    // Explicit type annotation to ensure that we don't duplicate
+                    // transforms in the final binary
+                    apply_transform(
+                        program,
+                        helpers,
+                        preset_env::transform_from_env::<&'_ dyn Comments>(
+                            unresolved_mark,
+                            Some(&comments),
+                            config,
+                            Assumptions::default(),
+                        ),
+                    )
                 }
-
-                let config = swc_core::ecma::preset_env::EnvConfig::from(
-                    swc_core::ecma::preset_env::Config {
-                        targets: Some(Targets::Versions(*versions)),
-                        mode,
-                        core_js,
-                        skip,
-                        include,
-                        exclude,
-                        shipped_proposals: extra.shipped_proposals.unwrap_or(false),
-                        force_all_transforms: extra.force_all_transforms.unwrap_or(false),
-                        debug: extra.debug.unwrap_or(false),
-                        loose: extra.loose.unwrap_or(false),
-                        ..Default::default()
-                    },
-                );
-
-                // Explicit type annotation to ensure that we don't duplicate transforms in the
-                // final binary
-                apply_transform(
-                    program,
-                    helpers,
-                    preset_env::transform_from_env::<&'_ dyn Comments>(
-                        unresolved_mark,
-                        Some(&comments),
-                        config,
-                        Assumptions::default(),
-                    ),
-                )
             }
             EcmascriptInputTransform::TypeScript {
                 // TODO(WEB-1213)
