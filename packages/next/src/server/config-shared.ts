@@ -429,6 +429,7 @@ export interface ExperimentalConfig {
    */
   partialFallbacks?: boolean
   dynamicOnHover?: boolean
+  turbopackPrefetchInDev?: boolean
   useOffline?: boolean
   unstableIO?: boolean
   optimisticRouting?: boolean
@@ -1843,6 +1844,7 @@ export const defaultConfig = Object.freeze({
     cachedNavigations: false,
     partialFallbacks: true,
     dynamicOnHover: false,
+    turbopackPrefetchInDev: false,
     useOffline: false,
     unstableIO: false,
     varyParams: false,
