@@ -61,6 +61,7 @@
                 ModuleValue {
                     module: "foo",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -226,6 +227,7 @@
                 ModuleValue {
                     module: "foo",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -356,6 +358,7 @@
                 ModuleValue {
                     module: "foo",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -535,6 +538,7 @@
                 ModuleValue {
                     module: "foo",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -665,6 +669,7 @@
                 ModuleValue {
                     module: "foo",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -844,6 +849,7 @@
                 ModuleValue {
                     module: "foo",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(

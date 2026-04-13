@@ -72,6 +72,7 @@
                 ModuleValue {
                     module: "react",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -575,6 +576,7 @@
                 ModuleValue {
                     module: "https://esm.sh/preact/jsx-runtime",
                     annotations: None,
+                    analyze_for_constants: false,
                 },
             ),
             Constant(
@@ -632,6 +634,7 @@
                         ),
                     ],
                     mutable: true,
+                    missing_unknown: false,
                 },
             ),
         ],
@@ -949,6 +952,7 @@
                                     ModuleValue {
                                         module: "./external",
                                         annotations: None,
+                                        analyze_for_constants: false,
                                     },
                                 ),
                                 Constant(
@@ -1070,6 +1074,7 @@
                                                 ModuleValue {
                                                     module: "./external",
                                                     annotations: None,
+                                                    analyze_for_constants: false,
                                                 },
                                             ),
                                             Constant(

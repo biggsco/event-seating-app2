@@ -96,6 +96,7 @@
             ModuleValue {
                 module: "node:module",
                 annotations: None,
+                analyze_for_constants: false,
             },
         ),
         prop: Constant(
@@ -304,6 +305,7 @@
             ModuleValue {
                 module: "node:module",
                 annotations: None,
+                analyze_for_constants: false,
             },
         ),
         prop: Constant(
