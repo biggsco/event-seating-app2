@@ -10,6 +10,7 @@
 pub mod analyzer;
 pub mod annotations;
 pub mod async_chunk;
+mod await_to_yield;
 pub mod bytes_source_transform;
 pub mod chunk;
 pub mod code_gen;
@@ -47,6 +48,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use await_to_yield::AwaitToYield;
 use bincode::{Decode, Encode};
 use either::Either;
 use itertools::Itertools;
@@ -1690,6 +1692,21 @@ async fn process_parse_result(
     options: Option<&EcmascriptModuleContentOptions>,
     scope_hoisting_options: Option<ScopeHoistingOptions<'_>>,
 ) -> Result<CodeGenResult> {
+    // When the target environment doesn't support async/await, we need to convert
+    // all AwaitExpr AST nodes to YieldExpr before emission. This handles both user
+    // TLA and code-gen-injected await (from async_module.rs) at the AST level,
+    // avoiding false positives from naive string replacement on inner_code.
+    let replace_await_with_yield = if let Some(opts) = options {
+        !*opts
+            .chunking_context
+            .environment()
+            .runtime_versions()
+            .supports_async_functions()
+            .await?
+    } else {
+        false
+    };
+
     with_consumed_parse_result(
         parsed,
         async |mut program, source_map, globals, eval_context, comments| -> Result<CodeGenResult> {
@@ -1804,6 +1821,13 @@ async fn process_parse_result(
             };
 
             process_content_with_code_gens(&mut program, globals, &mut code_gens);
+
+            // Convert AwaitExpr → YieldExpr at the AST level for environments
+            // without native async/await. Must run after code gen stmts are merged
+            // (which may inject AwaitExpr nodes from async_module.rs).
+            if replace_await_with_yield {
+                program.visit_mut_with(&mut AwaitToYield);
+            }
 
             for comments in code_gens.iter_mut().flat_map(|cg| cg.comments.as_mut()) {
                 let leading = Arc::unwrap_or_clone(take(&mut comments.leading));
