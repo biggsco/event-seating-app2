@@ -331,7 +331,8 @@ export interface NapiTurboEngineOptions {
 export declare function projectNew(
   options: NapiProjectOptions,
   turboEngineOptions: NapiTurboEngineOptions,
-  napiCallbacks: NapiNextTurbopackCallbacksJsObject
+  napiCallbacks: NapiNextTurbopackCallbacksJsObject,
+  daemon?: { __napiType: 'DaemonHandle' } | null
 ): Promise<{ __napiType: 'Project' }>
 export declare function projectUpdate(
   project: { __napiType: 'Project' },
@@ -667,3 +668,15 @@ export declare function initCustomTraceSubscriber(
 export declare function teardownTraceSubscriber(
   guardExternal: ExternalObject<RefCell>
 ): void
+/**
+ * Start the Turbopack daemon server. Blocks until the process is killed.
+ * Called by `next internal turbopack-daemon <socket-path>`.
+ */
+export declare function startTurbopackDaemon(socketPath: string): Promise<void>
+/**
+ * Connect to a Turbopack daemon at socketPath.
+ * Returns an opaque External handle for use in subsequent NAPI calls.
+ */
+export declare function connectTurbopackDaemon(
+  socketPath: string
+): Promise<{ __napiType: 'DaemonHandle' }>
